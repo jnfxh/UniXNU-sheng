@@ -169,6 +169,17 @@ workflows:
           cd "$CM_BUILD_DIR/UniXNU"
           ./unixnu defconfig sheng_macos_defconfig -D .. --os macos-27
           ./unixnu fetch --os macos-27
+          # Codemagic builders cannot reach git.kernel.org; rewrite the Ath12kWifi
+          # Linux source URL to the GitHub stable mirror (gregkh/linux, same commit
+          # 458c6079fc1d41d564c37679c8ace02cd83ee817 for Linux 7.0.14).
+          python3 - "$CM_BUILD_DIR/drivers/Ath12kWifi/tools/source-lock.json" <<'PY'
+          import json, sys
+          p = sys.argv[1]
+          d = json.load(open(p))
+          d['linux']['url'] = 'https://github.com/gregkh/linux.git'
+          json.dump(d, open(p, 'w'), indent=2)
+          print('rewrote linux url ->', d['linux']['url'])
+          PY
           python3 ../scripts/prepare-macos-install.py --reuse-policies
 
       - name: Build images
