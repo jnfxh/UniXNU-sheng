@@ -1,14 +1,18 @@
-# Codemagic CI configuration for UniXNU-sheng (fork: JiangnanmeetsZhiyu/UniXNU-sheng)
+# Codemagic CI configuration for UniXNU-sheng (official v1.1.2 tag source)
 #
-# Mirrors .github/workflows/macos-lab.yml (same pinned companion commits, same
-# package.sh build, plus the 96 GiB userdata-root.img build) on Codemagic's
-# macOS 26.5 / Xcode 26.6 build machines.
+# Mirrors the official .github/workflows/package.yml build, plus:
+#   1. The 96 GiB dual-boot userdata-root.img build (data_gib 210 -> 96).
+#   2. ShengUfs root partition name patch (userdata -> unixnu) for dual-boot.
+#   3. Ath12kWifi Linux source rewrite to the GitHub mirror (git.kernel.org unreachable).
+#   4. A HARD-REQUIRED fingerprint TA firmware download step so the 7.1 GiB
+#      Xiaomi fastboot archive is fetched and fpcsheng.mbn/keymint.mbn are
+#      extracted (previous builds silently skipped this -> Touch ID missing).
 #
-# Usage: Codemagic -> Add application -> GitHub -> JiangnanmeetsZhiyu/UniXNU-sheng
-#        -> select this YAML -> workflow "sheng-macos-27" -> branch "codemagic" -> Start new build.
+# Usage: Codemagic -> the app bound to the UniXNU-sheng fork -> this YAML ->
+#        workflow "sheng-macos-27" -> branch carrying this file -> Start build.
 #
 # Outputs (under artifacts/): boot-8gb/12gb/16gb.img, payload.img, kernel.macho,
-# package.manifest.json, userdata-root.json, userdata-root.img.zst
+# package.manifest.json, userdata-root.json, userdata-root.img.zst, data.dbr
 
 workflows:
   sheng-macos-27:
@@ -97,8 +101,8 @@ workflows:
           xcrun --sdk iphoneos --show-sdk-version
 
           brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef openssl@3 zstd glslang python@3.14
-          # Homebrew on this image rejects the blacktop/tap/ipsw cask
-          # ("invalid 'zap' stanza"), so fetch the prebuilt arm64 release binary instead.
+          # Homebrew on this image rejects the blacktop/tap/ipsw cask, so fetch
+          # the prebuilt arm64 release binary instead.
           IPSW_VERSION="3.1.763"
           mkdir -p "$HOME/.local/bin" /tmp/ipsw-dl
           curl -fsSL --retry 3 --retry-delay 5 \
@@ -148,7 +152,7 @@ workflows:
           rustup toolchain list
           rustup component list --installed | grep -q '^rust-src' || { echo "rust-src component missing" >&2; exit 1; }
 
-      - name: Prepare installation
+      - name: Prepare installation (fetch firmware, require fingerprint TAs)
         script: |
           set -euo pipefail
           export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
@@ -161,17 +165,19 @@ workflows:
           export NATIVE_METAL_DIR="$CM_BUILD_DIR/NativeMetal"
           export UNIXNU_NATIVEMETAL_DIR="$CM_BUILD_DIR/NativeMetal"
           export CLANG_BIN="$CM_BUILD_DIR/uefi-toolchain/"
+          export UNIXNU_REQUIRE_FINGERPRINT_TA=1
           python3 --version
-          # Dual-system (116 GiB unixnu partition): the macOS Data seed must fit root (16.4 GiB) + 1 GiB log reserve + 96 GiB Data.
-          # board.toml ships data_gib = 210 (single-boot on the 232 GiB userdata); override to 96 for the 116 GiB partition.
+
+          # Dual-system (116 GiB unixnu partition): Data seed must fit root
+          # (16.4 GiB) + 1 GiB log reserve + 96 GiB Data.
           sed -i '' 's/^"data_gib" = 210$/"data_gib" = 96/' "$CM_BUILD_DIR/board.toml"
           grep -n '^"data_gib"' "$CM_BUILD_DIR/board.toml"
+
           cd "$CM_BUILD_DIR/UniXNU"
           ./unixnu defconfig sheng_macos_defconfig -D .. --os macos-27
-          ./unixnu fetch --os macos-27
+
           # Codemagic builders cannot reach git.kernel.org; rewrite the Ath12kWifi
-          # Linux source URL to the GitHub stable mirror (gregkh/linux, same commit
-          # 458c6079fc1d41d564c37679c8ace02cd83ee817 for Linux 7.0.14).
+          # Linux source URL to the GitHub stable mirror.
           python3 - "$CM_BUILD_DIR/drivers/Ath12kWifi/tools/source-lock.json" <<'PY'
           import json, sys
           p = sys.argv[1]
@@ -180,7 +186,35 @@ workflows:
           json.dump(d, open(p, 'w'), indent=2)
           print('rewrote linux url ->', d['linux']['url'])
           PY
-          python3 ../scripts/prepare-macos-install.py --reuse-policies
+
+          # HARD-REQUIRED: download the 7.1 GiB Xiaomi fastboot archive and
+          # extract fpcsheng.mbn + keymint.mbn fingerprint TAs. Previously this
+          # step silently skipped, leaving Touch ID disabled.
+          echo "=== download-sheng-firmware.py (7.1 GiB, 32 connections) ==="
+          python3 "$CM_BUILD_DIR/scripts/download-sheng-firmware.py" --connections 32
+          echo "=== extract-sheng-firmware.py (fingerprint TAs) ==="
+          python3 "$CM_BUILD_DIR/scripts/extract-sheng-firmware.py" --delete-archive
+          echo "=== verify fingerprint TA staging ==="
+          python3 - "$CM_BUILD_DIR" <<'PY'
+          import json, sys, hashlib
+          from pathlib import Path
+          dev = Path(sys.argv[1])
+          manifest = json.loads((dev / 'firmware/fingerprint/manifest.json').read_text())
+          base = dev / '.cache/firmware/qcom/sm8550/sheng'
+          for name, expected in manifest['files'].items():
+              p = base / name
+              if not p.is_file():
+                  raise SystemExit(f'MISSING fingerprint TA: {name}')
+              data = p.read_bytes()
+              allowed = [expected['sha256']] + list(expected.get('alt_sha256', []))
+              if len(data) != expected['bytes'] or hashlib.sha256(data).hexdigest() not in allowed:
+                  raise SystemExit(f'Fingerprint TA identity mismatch: {name}')
+              print(f'  OK {name}: {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()[:16]}')
+          print('Fingerprint TAs staged and verified.')
+          PY
+
+          ./unixnu fetch --os macos-27
+          python3 ../scripts/prepare-macos-install.py
 
       - name: Build images
         script: |
@@ -196,8 +230,8 @@ workflows:
           export UNIXNU_NATIVEMETAL_DIR="$CM_BUILD_DIR/NativeMetal"
           export CLANG_BIN="$CM_BUILD_DIR/uefi-toolchain/"
           cd "$CM_BUILD_DIR"
-          # Dual-system: the kernel's ShengUfs root reader looks for the GPT partition named "unixnu" (created by
-          # scripts/dual_sys/partition.py behind Android's userdata) instead of "userdata".
+          # Dual-system: the kernel's ShengUfs root reader looks for the GPT
+          # partition named "unixnu" instead of "userdata".
           UFS_PATCHED=0
           for RL in $(find "$CM_BUILD_DIR" -path '*/drivers/ShengUfs/RootLayout.h' 2>/dev/null); do
             if grep -q 'static const char wanted\[\] = "userdata";' "$RL"; then
@@ -215,6 +249,33 @@ workflows:
             --gpu-backend native \
             --unixnu "$CM_BUILD_DIR/UniXNU" \
             --uefi "$CM_BUILD_DIR/uefi-sheng"
+
+      - name: Build root storage (userdata-root.img)
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          export DEVELOPER_DIR="/Applications/Xcode-26.6.app/Contents/Developer"
+          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export UNIXNU_IPSW_JOBS=16
+          export UNIXNU_UNIQUE_CHIP_ID="d7f6cbd0"
+          export UNIXNU_LAB_PASSWORD="Sheng2026!"
+          export NATIVE_METAL_DIR="$CM_BUILD_DIR/NativeMetal"
+          export UNIXNU_NATIVEMETAL_DIR="$CM_BUILD_DIR/NativeMetal"
+          export CLANG_BIN="$CM_BUILD_DIR/uefi-toolchain/"
+          cd "$CM_BUILD_DIR/UniXNU"
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '..', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          PY
 
       - name: Stage artifacts
         script: |
